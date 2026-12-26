@@ -4,6 +4,7 @@ const express = require('express')
 const app = express()
 
 const { Client, TablesDB } = require('node-appwrite')
+const { playableUrl } = require('./b2')
 
 const client = new Client()
     .setEndpoint(process.env.APPWRITE_ENDPOINT)
@@ -44,7 +45,7 @@ app.get('/stream/:youtubeId', async (req, res) => {
         })
 
         if (row.uploaded === true) {
-            return res.json({ streamUrl: row.fileUrl, cached: true })
+            return res.json({ streamUrl: await playableUrl(row.fileUrl), cached: true })
         } else {
             return res.status(404).json({ cached: false })
         }

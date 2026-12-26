@@ -1,7 +1,7 @@
 require('dotenv').config()
 
-const { Client, TablesDB, Storage, Query } = require('node-appwrite')
-const { InputFile } = require('node-appwrite/file')
+const { Client, TablesDB, Query } = require('node-appwrite')
+const { uploadToB2 } = require('./b2')
 const { execFile } = require('child_process')
 const util = require('util')
 const fs = require('fs')
@@ -15,7 +15,6 @@ const client = new Client()
     .setKey(process.env.APPWRITE_API_KEY)
 
 const tablesDB = new TablesDB(client)
-const storage = new Storage(client)
 
 const PAGE_SIZE = 100
 const DELAY_MS = 3000   // pause between songs so YouTube does not rate limit us
@@ -44,27 +43,8 @@ async function fetchAllRows() {
     }
 }
 
-// Upload a file. If an earlier run uploaded it but crashed before updating
-// the row, the file ID is already taken (409), so replace the old file.
-async function uploadFile(fileId, filePath, fileName) {
-    const params = () => ({
-        bucketId: process.env.APPWRITE_BUCKET_ID,
-        fileId: fileId,
-        file: InputFile.fromPath(filePath, fileName)
-    })
-
-    try {
-        return await storage.createFile(params())
-    } catch (err) {
-        if (err.code !== 409) throw err
-        console.log('File already in storage, replacing it')
-        await storage.deleteFile({
-            bucketId: process.env.APPWRITE_BUCKET_ID,
-            fileId: fileId
-        })
-        return await storage.createFile(params())
-    }
-}
+// .webm is Opus (format 251), .m4a is AAC (format 140)
+const audioType = fileName => fileName.endsWith('.m4a') ? 'audio/mp4' : 'audio/webm'
 
 async function seedOne(row) {
     const rowId = row.$id
@@ -72,7 +52,7 @@ async function seedOne(row) {
     const videoUrl = `https://www.youtube.com/watch?v=${youtubeId}`
 
     // STEP 1: download audio to temp/
-    // yt-dlp skips live streams and files over the 50MB bucket limit
+    // yt-dlp skips live streams and files over 50MB
     const downloadArgs = [
         '--remote-components', 'ejs:github',
         '--no-progress',
@@ -106,14 +86,11 @@ async function seedOne(row) {
     const [title, artist, duration] = stdout.trim().split('|||')
     console.log(`${title} / ${artist} / ${duration}s`)
 
-    // STEP 3: upload the file to Appwrite Storage
-    console.log('Uploading to Appwrite Storage...')
-    const uploaded = await uploadFile(rowId, filePath, fileName)
+    // STEP 3: upload the file to Backblaze B2
+    console.log('Uploading to B2...')
+    const fileUrl = await uploadToB2(rowId, fs.readFileSync(filePath), audioType(fileName))
 
-    // STEP 4: build the public file URL
-    const fileUrl = `${process.env.APPWRITE_ENDPOINT}/storage/buckets/${process.env.APPWRITE_BUCKET_ID}/files/${uploaded.$id}/view?project=${process.env.APPWRITE_PROJECT_ID}`
-
-    // STEP 5: update the row. The row always exists now, so updateRow is enough,
+    // STEP 4: update the row. The row always exists now, so updateRow is enough,
     // and it leaves playCount and lastPlayedAt alone.
     await tablesDB.updateRow({
         databaseId: process.env.APPWRITE_DATABASE_ID,
@@ -123,13 +100,12 @@ async function seedOne(row) {
             title: title,
             artist: artist,
             duration: parseInt(duration) || null,
-            appwriteFileId: uploaded.$id,
             fileUrl: fileUrl,
             uploaded: true
         }
     })
 
-    // STEP 6: delete the local temp file
+    // STEP 5: delete the local temp file
     fs.unlinkSync(filePath)
     console.log('Done')
 }
